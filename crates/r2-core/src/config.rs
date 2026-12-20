@@ -140,6 +140,13 @@ pub struct AgentConfig {
     /// spawn 工具 timeout_mins 缺省值（分钟；reg.timeout_mins=0 时 watcher 的兜底）
     #[serde(default = "default_watch_timeout_mins")]
     pub watch_timeout_mins: u64,
+    /// 每日自升级检查开关（v0.19.0）：true 时每日查一次 GitHub latest release
+    #[serde(default = "default_upgrade_check_enabled")]
+    pub upgrade_check_enabled: bool,
+    /// 自动升级档位（v0.19.0）：false = A 档通知制（发现新版发飞书通知，
+    /// 回复 /upgrade 升级）；true = B 档全自动（下载替换 + 自动重启生效）
+    #[serde(default)]
+    pub auto_upgrade: bool,
 }
 
 /// 上下文管理配置
@@ -288,9 +295,9 @@ fn default_env_clean() -> bool {
     true
 }
 /// 默认 Extension 清单（全装 = v0.13 行为等价；v0.17.0 加 restart 官方重启通道；
-/// v0.18.0 加 watch 后台任务监控）
+/// v0.18.0 加 watch 后台任务监控；v0.19.0 加 upgrade 自升级）
 pub fn default_extensions() -> Vec<String> {
-    ["evolution", "tasks", "summon", "mcp-admin", "restart", "watch"]
+    ["evolution", "tasks", "summon", "mcp-admin", "restart", "watch", "upgrade"]
         .iter()
         .map(|s| s.to_string())
         .collect()
@@ -304,6 +311,10 @@ fn default_watch_wake_max_per_min() -> u32 {
 }
 fn default_watch_timeout_mins() -> u64 {
     240
+}
+fn default_upgrade_check_enabled() -> bool {
+    // 默认开：每日一次，GitHub 无 token 限流 60/h 远够
+    true
 }
 fn default_max_total_tokens() -> usize {
     // 0 = 自动：post_process / Agent 构造时按 models 注册表推导窗口预算
@@ -414,6 +425,8 @@ impl Default for AgentConfig {
             watch_window_secs: default_watch_window_secs(),
             watch_wake_max_per_min: default_watch_wake_max_per_min(),
             watch_timeout_mins: default_watch_timeout_mins(),
+            upgrade_check_enabled: default_upgrade_check_enabled(),
+            auto_upgrade: false,
         }
     }
 }
@@ -864,7 +877,7 @@ bash_restrict_workdir = true
         assert_eq!(config.agent.extensions, default_extensions());
         assert_eq!(
             config.agent.extensions,
-            vec!["evolution", "tasks", "summon", "mcp-admin", "restart", "watch"]
+            vec!["evolution", "tasks", "summon", "mcp-admin", "restart", "watch", "upgrade"]
         );
         // 显式裁剪清单
         let toml_str = r#"
@@ -873,6 +886,19 @@ extensions = ["tasks"]
 "#;
         let config = Config::load_from_str(toml_str).unwrap();
         assert_eq!(config.agent.extensions, vec!["tasks"]);
+    }
+
+    #[test]
+    fn test_upgrade_config_defaults() {
+        // v0.19.0：旧配置无新字段 → 向后兼容默认（检查开 / A 档通知制）
+        let config = Config::load_from_str(FULL_TOML).unwrap();
+        assert!(config.agent.upgrade_check_enabled);
+        assert!(!config.agent.auto_upgrade);
+        // 显式 B 档
+        let toml_str = "[agent]\nauto_upgrade = true\nupgrade_check_enabled = false\n";
+        let config = Config::load_from_str(toml_str).unwrap();
+        assert!(config.agent.auto_upgrade);
+        assert!(!config.agent.upgrade_check_enabled);
     }
 
     #[test]

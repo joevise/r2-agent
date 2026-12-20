@@ -3,7 +3,7 @@ members = ["crates/r2-core", "crates/r2-cli"]
 resolver = "2"
 
 [workspace.package]
-version = "0.18.0"
+version = "0.19.0"
 edition = "2021"
 license = "MIT"
 description = "R2 Agent — Small droid, big jobs. A minimal Rust Agent runtime."
@@ -30,6 +30,10 @@ tracing-subscriber = "0.3"
 
 # UUID
 uuid = { version = "1", features = ["v4"] }
+
+# 自升级（v0.19.0）：release tar.gz 解压（默认 rust-backend miniz_oxide，无系统依赖）
+flate2 = "1"
+tar = "0.4"
 
 # 沙箱 rlimits
 libc = "0.2"

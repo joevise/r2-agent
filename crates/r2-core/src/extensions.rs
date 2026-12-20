@@ -47,6 +47,7 @@ pub fn builtin() -> Vec<Arc<dyn Extension>> {
         Arc::new(McpAdminExtension),
         Arc::new(RestartExtension),
         Arc::new(WatchExtension),
+        Arc::new(UpgradeExtension),
     ]
 }
 
@@ -208,6 +209,25 @@ impl Extension for WatchExtension {
     }
 }
 
+/// upgrade：自升级（v0.19.0）——upgrade 工具（检测/下载/替换 + 自动重启生效，
+/// 过权限门：换代码 = 信任边界变化）
+struct UpgradeExtension;
+
+impl Extension for UpgradeExtension {
+    fn name(&self) -> &str {
+        "upgrade"
+    }
+    fn title(&self) -> &str {
+        ""
+    }
+    fn description(&self) -> &str {
+        "自升级（upgrade 工具，下载替换 + 自动重启，过权限门）"
+    }
+    fn tools(&self, _ctx: &ExtCtx) -> Vec<Box<dyn Tool>> {
+        vec![Box::new(crate::tools::upgrade::UpgradeTool::new())]
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -227,7 +247,7 @@ mod tests {
         let names: Vec<String> = builtin().iter().map(|e| e.name().to_string()).collect();
         assert_eq!(
             names,
-            vec!["evolution", "tasks", "summon", "mcp-admin", "restart", "watch"]
+            vec!["evolution", "tasks", "summon", "mcp-admin", "restart", "watch", "upgrade"]
         );
         for e in builtin() {
             assert!(!e.description().is_empty(), "{} 缺 description", e.name());
@@ -257,12 +277,12 @@ mod tests {
     #[test]
     fn test_resolve_for_evolution_enabled_filter() {
         let mut agent = crate::config::AgentConfig::default();
-        // 默认全开：6 个全在
-        assert_eq!(resolve_for(&agent).len(), 6);
+        // 默认全开：7 个全在
+        assert_eq!(resolve_for(&agent).len(), 7);
         // v0.13 兼容开关：false 时过滤 evolution（即便清单里有）
         agent.evolution_enabled = false;
         let out = resolve_for(&agent);
-        assert_eq!(out.len(), 5);
+        assert_eq!(out.len(), 6);
         assert!(!out.iter().any(|e| e.name() == "evolution"));
     }
 
@@ -294,17 +314,18 @@ mod tests {
         assert_eq!(tool_name(&by_name("mcp-admin")), "mcp");
         assert_eq!(tool_name(&by_name("restart")), "restart");
         assert_eq!(tool_name(&by_name("watch")), "spawn");
+        assert_eq!(tool_name(&by_name("upgrade")), "upgrade");
     }
 
     #[test]
     fn test_default_extensions_resolve_full_set() {
-        // 默认清单 = 全装（v0.13 行为等价 + restart + watch）：6 extension、5 个工具、1 hook
+        // 默认清单 = 全装（v0.13 行为等价 + restart + watch + upgrade）：7 extension、6 个工具、1 hook
         let out = resolve(&crate::config::default_extensions());
-        assert_eq!(out.len(), 6);
+        assert_eq!(out.len(), 7);
         let c = ctx();
         let n_tools: usize = out.iter().map(|e| e.tools(&c).len()).sum();
         let n_hooks: usize = out.iter().map(|e| e.hooks().len()).sum();
-        assert_eq!(n_tools, 5);
+        assert_eq!(n_tools, 6);
         assert_eq!(n_hooks, 1);
     }
 }

@@ -11,6 +11,7 @@ pub(crate) mod restart;
 pub(crate) mod spawn;
 pub(crate) mod summon;
 pub(crate) mod task_tool;
+pub(crate) mod upgrade;
 mod write;
 
 use crate::types::{ToolCall, ToolSchema};
@@ -251,8 +252,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let reg = make_registry(tmp.path());
         let schemas = reg.schemas();
-        // 默认清单下 10 个（核心 5 + tasks/summon/mcp-admin/restart/watch 各 1）
-        assert_eq!(schemas.len(), 10);
+        // 默认清单下 11 个（核心 5 + tasks/summon/mcp-admin/restart/watch/upgrade 各 1）
+        assert_eq!(schemas.len(), 11);
         let names: Vec<&str> = schemas.iter().map(|s| s.name.as_str()).collect();
         assert!(names.contains(&"read"));
         assert!(names.contains(&"write"));

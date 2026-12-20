@@ -514,6 +514,14 @@ impl Hook for ApprovalHook {
     }
 
     async fn on_tool_start(&self, call: &ToolCall, ctx: &HookCtx<'_>) -> Option<String> {
+        // v0.19.0：upgrade 工具恒黄——换代码 = 信任边界变化，必须审批。
+        // 独立分支（不依赖 command 参数判定），在 bash/spawn 判定之前；
+        // command 用合成值 "upgrade"（留痕/白名单/审批卡可读）
+        if call.name == "upgrade" {
+            return self
+                .yellow_flow(ctx, "upgrade", "升级 R2 自身（下载新版二进制替换并重启）", "self-upgrade")
+                .await;
+        }
         // MCP/文件工具不进门（MCP 是显式安装的受信工具；write/edit 本就锁 work_dir）。
         // v0.18.0：spawn 的 command 同样过门（黄级照样拦/走审批）
         if !(call.name == "bash" || call.name == "spawn") {
@@ -538,60 +546,71 @@ impl Hook for ApprovalHook {
             }
             Gate::Yellow { reason } => {
                 let rule = yellow_rule(command).unwrap_or_default();
-                // 白名单（forever / session 词前缀或规则名）命中 → 留痕放行
-                if self.hub.is_allowed(ctx.session_id, command, &rule) {
-                    self.hub.log(ctx.session_id, command, &reason, "whitelist", "");
-                    return None;
-                }
-                // 批1：无审批通道一律默认拒绝（先紧后松，预期行为）
-                if !self.hub.has_subscribers() {
-                    self.hub.log(ctx.session_id, command, &reason, "no-channel-deny", "");
-                    return Some(format!(
-                        "此操作需授权，但当前无审批通道（控制台未接入审批 UI），默认拒绝。\
-                         命令：{command}。请在 permissions.toml 预授权或接入审批 UI。"
-                    ));
-                }
-                let ticket = self.hub.request(ctx.session_id, command, &reason);
-                if let Some(emitter) = ctx.emitter {
-                    let _ = emitter.send(AgentEvent::ApprovalRequest {
-                        id: ticket.id,
-                        command: command.to_string(),
-                        reason: reason.clone(),
-                    });
-                }
-                let timeout = std::time::Duration::from_secs(self.hub.timeout_secs);
-                match tokio::time::timeout(timeout, ticket.rx).await {
-                    Ok(Ok(Decision::Allow(Scope::Once))) => {
-                        self.hub.log(ctx.session_id, command, &reason, "allow", "once");
-                        None
-                    }
-                    Ok(Ok(Decision::Allow(Scope::Session))) => {
-                        self.hub.grant_session(ctx.session_id, &rule);
-                        self.hub.log(ctx.session_id, command, &reason, "allow", "session");
-                        None
-                    }
-                    Ok(Ok(Decision::Allow(Scope::Forever))) => {
-                        self.hub.grant_forever(&rule);
-                        self.hub.log(ctx.session_id, command, &reason, "allow", "forever");
-                        None
-                    }
-                    Ok(Ok(Decision::Deny)) => {
-                        self.hub.log(ctx.session_id, command, &reason, "deny", "");
-                        // 不用 ERROR 前缀：拒绝不是工具故障，不进失败重试硬信号
-                        Some(
-                            "用户未批准该操作。请换不改变系统状态的方案，或向用户说明理由后重试。"
-                                .to_string(),
-                        )
-                    }
-                    // oneshot 发送端被丢（Hub 关闭）按超时同策：默认拒绝
-                    Ok(Err(_)) | Err(_) => {
-                        self.hub.log(ctx.session_id, command, &reason, "timeout-deny", "");
-                        Some(format!(
-                            "授权请求 {} 秒无人应答，默认拒绝（铁律：无人应答=拒绝）。命令：{command}",
-                            self.hub.timeout_secs
-                        ))
-                    }
-                }
+                self.yellow_flow(ctx, command, &reason, &rule).await
+            }
+        }
+    }
+}
+
+impl ApprovalHook {
+    /// 黄级流程（upgrade 恒黄分支与 bash/spawn judge 黄级共用）：
+    /// 白名单命中放行 → 无通道默认拒 → 发起审批等决策（超时/关闭默认拒）
+    async fn yellow_flow(
+        &self,
+        ctx: &HookCtx<'_>,
+        command: &str,
+        reason: &str,
+        rule: &str,
+    ) -> Option<String> {
+        // 白名单（forever / session 词前缀或规则名）命中 → 留痕放行
+        if self.hub.is_allowed(ctx.session_id, command, rule) {
+            self.hub.log(ctx.session_id, command, reason, "whitelist", "");
+            return None;
+        }
+        // 批1：无审批通道一律默认拒绝（先紧后松，预期行为）
+        if !self.hub.has_subscribers() {
+            self.hub.log(ctx.session_id, command, reason, "no-channel-deny", "");
+            return Some(format!(
+                "此操作需授权，但当前无审批通道（控制台未接入审批 UI），默认拒绝。\
+                 命令：{command}。请在 permissions.toml 预授权或接入审批 UI。"
+            ));
+        }
+        let ticket = self.hub.request(ctx.session_id, command, reason);
+        if let Some(emitter) = ctx.emitter {
+            let _ = emitter.send(AgentEvent::ApprovalRequest {
+                id: ticket.id,
+                command: command.to_string(),
+                reason: reason.to_string(),
+            });
+        }
+        let timeout = std::time::Duration::from_secs(self.hub.timeout_secs);
+        match tokio::time::timeout(timeout, ticket.rx).await {
+            Ok(Ok(Decision::Allow(Scope::Once))) => {
+                self.hub.log(ctx.session_id, command, reason, "allow", "once");
+                None
+            }
+            Ok(Ok(Decision::Allow(Scope::Session))) => {
+                self.hub.grant_session(ctx.session_id, rule);
+                self.hub.log(ctx.session_id, command, reason, "allow", "session");
+                None
+            }
+            Ok(Ok(Decision::Allow(Scope::Forever))) => {
+                self.hub.grant_forever(rule);
+                self.hub.log(ctx.session_id, command, reason, "allow", "forever");
+                None
+            }
+            Ok(Ok(Decision::Deny)) => {
+                self.hub.log(ctx.session_id, command, reason, "deny", "");
+                // 不用 ERROR 前缀：拒绝不是工具故障，不进失败重试硬信号
+                Some("用户未批准该操作。请换不改变系统状态的方案，或向用户说明理由后重试。".to_string())
+            }
+            // oneshot 发送端被丢（Hub 关闭）按超时同策：默认拒绝
+            Ok(Err(_)) | Err(_) => {
+                self.hub.log(ctx.session_id, command, reason, "timeout-deny", "");
+                Some(format!(
+                    "授权请求 {} 秒无人应答，默认拒绝（铁律：无人应答=拒绝）。命令：{command}",
+                    self.hub.timeout_secs
+                ))
             }
         }
     }
@@ -981,6 +1000,34 @@ mod tests {
         // 黄级无审批通道默认拒
         let r = hook.on_tool_start(&spawn_call("sudo apt install vim"), &ctx).await;
         assert!(r.expect("spawn 黄级应拦截").contains("无审批通道"));
+    }
+
+    #[tokio::test]
+    async fn test_hook_upgrade_always_yellow() {
+        // v0.19.0：upgrade 工具恒黄（独立分支，不依赖 command 参数判定）
+        let tmp = tempfile::tempdir().unwrap();
+        let hub = Arc::new(temp_hub(&tmp));
+        let hook = ApprovalHook::new(hub.clone());
+        let mut provider = NullProvider;
+        let signals = crate::evolution::TurnSignals::default();
+        let ctx = hook_ctx(&mut provider, &signals, "s1");
+        let upgrade_call = ToolCall {
+            id: "t".into(),
+            name: "upgrade".into(),
+            arguments: "{}".to_string(), // 无 command 参数照样拦
+        };
+        // ① 无审批通道 → 默认拒，文案走黄级流程
+        let r = hook.on_tool_start(&upgrade_call, &ctx).await;
+        let msg = r.expect("upgrade 恒黄应拦截");
+        assert!(msg.contains("无审批通道"), "{msg}");
+        // 留痕：command = 合成值 "upgrade"
+        let body = std::fs::read_to_string(tmp.path().join("approvals.log")).unwrap();
+        let v: serde_json::Value = serde_json::from_str(body.lines().next().unwrap()).unwrap();
+        assert_eq!(v["command"], "upgrade");
+        assert_eq!(v["decision"], "no-channel-deny");
+        // ② forever 白名单（规则名 self-upgrade）→ 留痕放行
+        hub.grant_forever("self-upgrade");
+        assert!(hook.on_tool_start(&upgrade_call, &ctx).await.is_none());
     }
 
     #[tokio::test]

@@ -2057,7 +2057,7 @@ async fn dm_slash_command(
     };
     match cmd {
         "/help" => Some(
-            "📋 可用命令：\n             /model [名字] — 查看/切换模型（不带参数列出可用档案）\n             /new — 开启新话题（历史自动归档）\n             /status — 当前模型/会话/通道状态\n             /approve <id> [1|2|3] — 放行授权请求（仅此一次/本会话/永远，缺省 1）\n             /deny <id> — 拒绝授权请求\n             /restart — 重启服务（配置改动生效，未完成任务自动续跑）\n             /help — 本帮助\n\n💡 回复进行中直接发消息 = ⚡ 插话转向（不用等它跑完）"
+            "📋 可用命令：\n             /model [名字] — 查看/切换模型（不带参数列出可用档案）\n             /new — 开启新话题（历史自动归档）\n             /status — 当前模型/会话/通道状态\n             /approve <id> [1|2|3] — 放行授权请求（仅此一次/本会话/永远，缺省 1）\n             /deny <id> — 拒绝授权请求\n             /restart — 重启服务（配置改动生效，未完成任务自动续跑）\n             /upgrade — 检测并升级到最新版本（自动下载替换 + 重启生效）\n             /help — 本帮助\n\n💡 回复进行中直接发消息 = ⚡ 插话转向（不用等它跑完）"
                 .to_string(),
         ),
         "/approve" | "/deny" => {
@@ -2112,6 +2112,11 @@ async fn dm_slash_command(
             } else {
                 "（已有重启在进行中，无需重复触发）".to_string()
             })
+        }
+        "/upgrade" => {
+            // v0.19.0 自升级（A 档通知制的手动入口）：查 latest → 已最新/失败回执
+            // → 有新版下载替换 → 复用 exec 重启通道生效（marker 回报本对话）
+            Some(dm_upgrade(state, open_id).await)
         }
         "/status" => {
             let cfg = state.config.lock().expect("config 锁中毒").clone();
@@ -2241,6 +2246,63 @@ async fn dm_slash_command(
             }
         }
         _ => Some(format!("未知命令 {cmd}——/help 查看可用命令")),
+    }
+}
+
+/// /upgrade 斜杠命令执行（网络部分不进单测；回执文案走纯函数 upgrade_slash_reply）
+async fn dm_upgrade(state: &Arc<WebState>, open_id: &str) -> String {
+    use r2_core::upgrade as up;
+    let info = match up::fetch_latest().await {
+        Ok(i) => i,
+        Err(e) => return upgrade_slash_reply(&UpgradeSlash::QueryFailed(e)),
+    };
+    if !up::has_newer(up::current_version(), &info.tag) {
+        return upgrade_slash_reply(&UpgradeSlash::Latest(up::current_version().to_string()));
+    }
+    let tag = info.tag.clone();
+    match up::perform_upgrade(&info).await {
+        Ok(_) => {
+            // 复用 v0.17.0 exec 重启通道：marker 回报本对话（重启完成自动发 ✅）
+            let ok = schedule_restart(
+                state,
+                &format!("升级到 {tag}"),
+                RestartNotify::Feishu(open_id.to_string()),
+            )
+            .await;
+            upgrade_slash_reply(&UpgradeSlash::Upgraded(tag, ok))
+        }
+        // 失败：二进制未替换/有 .old 兜底，服务不受影响
+        Err(e) => upgrade_slash_reply(&UpgradeSlash::Failed(e)),
+    }
+}
+
+/// /upgrade 回执三种态（+重启防重入命中），纯函数组装便于单测
+enum UpgradeSlash {
+    /// 当前已是最新（值为当前版本号）
+    Latest(String),
+    /// latest 查询失败（网络）
+    QueryFailed(String),
+    /// 替换成功（tag, 重启是否成功调度）
+    Upgraded(String, bool),
+    /// 下载/解压/替换失败
+    Failed(String),
+}
+
+fn upgrade_slash_reply(o: &UpgradeSlash) -> String {
+    match o {
+        UpgradeSlash::Latest(cur) => format!("当前已是最新版 {cur}"),
+        UpgradeSlash::QueryFailed(e) => {
+            format!("查询失败（网络）：{e}——稍后再试或手动下载")
+        }
+        UpgradeSlash::Upgraded(tag, true) => {
+            format!("🔄 已升级到 {tag}，服务重启中——几秒后恢复，未完成任务自动续跑")
+        }
+        UpgradeSlash::Upgraded(tag, false) => {
+            format!("🔄 已升级到 {tag}（已有重启在进行中，生效后即为新版）")
+        }
+        UpgradeSlash::Failed(e) => {
+            format!("升级失败：{e}——服务保持当前版本（备份 .old 兜底，可手动回滚）")
+        }
     }
 }
 
@@ -4614,6 +4676,111 @@ fn spawn_restart_signal_pump(state: &Arc<WebState>) {
     });
 }
 
+// ── v0.19.0 自升级：每日检查 ──
+
+/// A 档通知文案（纯函数可测）
+fn upgrade_notify_text(latest: &str, current: &str) -> String {
+    format!(
+        "📦 发现新版本 {latest}（当前 {current}）。回复 /upgrade 升级，或让 agent 用 upgrade 工具"
+    )
+}
+
+/// B 档自动升级开始文案（纯函数可测）
+fn upgrade_auto_start_text(latest: &str) -> String {
+    format!("🔄 发现新版 {latest}，自动升级中…")
+}
+
+/// B 档自动升级失败文案（纯函数可测）
+fn upgrade_auto_failed_text(err: &str) -> String {
+    format!("⚠️ 自动升级失败：{err}——服务保持当前版本")
+}
+
+/// 收集全部 active 档案 DM 的 (agent, open_id, client)（startup_recover_dm 同款
+/// sid 扫描模式：遍历 `{profile_dir}/dm/*.sid` 取 open_id，client 从通道表拿）。
+/// 锁内收集完即放——不持通道锁跨 await
+fn collect_dm_targets(state: &Arc<WebState>) -> Vec<(String, String, Arc<FeishuClient>)> {
+    let table = state.channels.lock().expect("通道锁中毒");
+    let mut out = Vec::new();
+    for (agent, rt) in table.iter() {
+        let dm_dir = agents::profile_dir(agent).join("dm");
+        let Ok(entries) = std::fs::read_dir(&dm_dir) else {
+            continue; // 无 dm 目录 = 该档案从未有过 DM
+        };
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if let Some(oid) = name.strip_suffix(".sid") {
+                out.push((agent.clone(), oid.to_string(), rt.client.clone()));
+            }
+        }
+    }
+    out
+}
+
+/// 广播文案到全部 DM 目标（各发各的 client，失败静默——通知不阻塞主流程）
+fn broadcast_dm(targets: &[(String, String, Arc<FeishuClient>)], text: &str) {
+    for (_, oid, client) in targets {
+        let c = client.clone();
+        let o = oid.clone();
+        let t = text.to_string();
+        tokio::spawn(async move {
+            let _ = c.send_text(&o, &t).await;
+        });
+    }
+}
+
+/// 每日自升级检查（v0.19.0）：首次延迟 60s 查，之后每 24h 一次。
+/// 发现新版：A 档（auto_upgrade=false，默认）通知全部 active DM；
+/// B 档自动下载替换 → schedule_restart(Silent)（通知已发过，重启后 startup
+/// recover 恢复）。fetch 失败静默 eprintln（网络抖动是常态，不骚扰用户）
+fn spawn_upgrade_check(state: &Arc<WebState>) {
+    let st = state.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        loop {
+            upgrade_check_once(&st).await;
+            tokio::time::sleep(Duration::from_secs(24 * 3600)).await;
+        }
+    });
+}
+
+async fn upgrade_check_once(state: &Arc<WebState>) {
+    use r2_core::upgrade as up;
+    let (enabled, auto) = {
+        let cfg = state.config.lock().expect("config 锁中毒");
+        (cfg.agent.upgrade_check_enabled, cfg.agent.auto_upgrade)
+    };
+    if !enabled {
+        return;
+    }
+    let info = match up::fetch_latest().await {
+        Ok(i) => i,
+        Err(e) => {
+            eprintln!("[upgrade] 每日检查查询失败：{e}");
+            return;
+        }
+    };
+    if !up::has_newer(up::current_version(), &info.tag) {
+        return;
+    }
+    let targets = collect_dm_targets(state);
+    if !auto {
+        broadcast_dm(&targets, &upgrade_notify_text(&info.tag, up::current_version()));
+        return;
+    }
+    // B 档全自动
+    broadcast_dm(&targets, &upgrade_auto_start_text(&info.tag));
+    match up::perform_upgrade(&info).await {
+        Ok(tag) => {
+            eprintln!("[upgrade] 自动升级完成（{tag}），调度重启生效");
+            schedule_restart(state, &format!("自动升级到 {tag}"), RestartNotify::Silent).await;
+        }
+        Err(e) => {
+            eprintln!("[upgrade] 自动升级失败：{e}");
+            broadcast_dm(&targets, &upgrade_auto_failed_text(&e));
+        }
+    }
+}
+
 /// 启动时恢复重启 marker（v0.17.0 自愈回报）：读入 restart_ctx 等通道首次
 /// Connected 回报；Console/Silent 无需通道，直接记日志 + 删 marker。
 fn restore_restart_ctx(state: &Arc<WebState>) {
@@ -4684,6 +4851,8 @@ pub async fn run(config: Config, port: u16, host: String) -> Result<(), Box<dyn 
     spawn_restart_signal_pump(&state);
     // v0.18.0：后台任务 watcher（spawn/watch 体系：完成信号 → 唤醒原会话）
     spawn_watcher(state.clone());
+    // v0.19.0：每日自升级检查（A 档通知 / B 档全自动）
+    spawn_upgrade_check(&state);
     // v0.17.0：重启 marker 恢复（Feishu 回报等通道首次 Connected；Console/Silent 直接删）
     restore_restart_ctx(&state);
     let state_channels = state.clone();
@@ -6097,6 +6266,82 @@ mod tests {
         assert!(restart_marker_path().exists());
         let ctx = state.restart_ctx.lock().unwrap().clone();
         assert_eq!(ctx, Some(("飞书触发".to_string(), RestartNotify::Feishu("ou_r".into()))));
+        std::env::set_var("HOME", old_home);
+    }
+
+    // ═══ v0.19.0 自升级 ═══
+
+    #[test]
+    fn test_upgrade_slash_reply_states() {
+        // 三种态 + 重启防重入命中
+        let r = upgrade_slash_reply(&UpgradeSlash::Latest("0.19.0".into()));
+        assert!(r.contains("已是最新版 0.19.0"), "{r}");
+        let r = upgrade_slash_reply(&UpgradeSlash::QueryFailed("连接超时".into()));
+        assert!(r.contains("查询失败（网络）"), "{r}");
+        assert!(r.contains("连接超时"), "{r}");
+        let r = upgrade_slash_reply(&UpgradeSlash::Upgraded("v0.19.0".into(), true));
+        assert!(r.contains("已升级到 v0.19.0"), "{r}");
+        assert!(r.contains("重启中"), "{r}");
+        let r = upgrade_slash_reply(&UpgradeSlash::Upgraded("v0.19.0".into(), false));
+        assert!(r.contains("已有重启在进行中"), "{r}");
+        let r = upgrade_slash_reply(&UpgradeSlash::Failed("包内找不到 r2".into()));
+        assert!(r.contains("升级失败"), "{r}");
+        assert!(r.contains("保持当前版本"), "{r}");
+    }
+
+    #[test]
+    fn test_upgrade_notify_texts() {
+        let t = upgrade_notify_text("v0.19.0", "0.18.0");
+        assert!(t.contains("📦 发现新版本 v0.19.0（当前 0.18.0）"), "{t}");
+        assert!(t.contains("/upgrade"), "{t}");
+        assert!(t.contains("upgrade 工具"), "{t}");
+        let t = upgrade_auto_start_text("v0.19.0");
+        assert!(t.contains("自动升级中"), "{t}");
+        let t = upgrade_auto_failed_text("下载不完整");
+        assert!(t.contains("自动升级失败：下载不完整"), "{t}");
+        assert!(t.contains("保持当前版本"), "{t}");
+    }
+
+    #[test]
+    fn test_collect_dm_targets() {
+        let _g = HOME_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        let old_home = std::env::var("HOME").unwrap_or_default();
+        std::env::set_var("HOME", tmp.path());
+
+        let state = Arc::new(make_test_state("/tmp/sessions"));
+        // 无通道 → 空
+        assert!(collect_dm_targets(&state).is_empty());
+        // 注册两个通道：cfo 有 dm 目录（2 个 sid + 1 个 .pending + 1 个杂文件），
+        // cto 无 dm 目录
+        let dm_dir = agents::profile_dir("cfo").join("dm");
+        std::fs::create_dir_all(&dm_dir).unwrap();
+        std::fs::write(dm_dir.join("ou_1.sid"), "sid1").unwrap();
+        std::fs::write(dm_dir.join("ou_2.sid"), "sid2").unwrap();
+        std::fs::write(dm_dir.join("ou_3.pending"), "x").unwrap();
+        std::fs::write(dm_dir.join("note.txt"), "x").unwrap();
+        for name in ["cfo", "cto"] {
+            state.channels.lock().unwrap().insert(
+                name.to_string(),
+                FeishuRuntime {
+                    client: test_feishu_client(),
+                    app_id: String::new(),
+                    app_secret: String::new(),
+                    status: ChannelStatus::Connected,
+                    startup_recovered: true,
+                },
+            );
+        }
+        let mut targets = collect_dm_targets(&state);
+        targets.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+        assert_eq!(targets.len(), 2);
+        assert_eq!(targets[0].0, "cfo");
+        assert_eq!(targets[0].1, "ou_1");
+        assert_eq!(targets[1].1, "ou_2");
+        // .pending / 杂文件不收集；cto 无 dm 目录不收集
+        assert!(!targets.iter().any(|t| t.1 == "ou_3"));
+        assert!(targets.iter().all(|t| t.0 == "cfo"));
+
         std::env::set_var("HOME", old_home);
     }
 }

@@ -60,6 +60,7 @@ pub mod session;
 mod session_api;
 pub mod tools;
 pub mod types;
+pub mod upgrade;
 
 pub use agent::Agent;
 pub use config::Config;

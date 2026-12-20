@@ -97,7 +97,7 @@ app_secret = ""
 每个分身绑定一个飞书自建应用（WebSocket 长连接，无需公网回调 / HTTPS / Nginx）：
 
 - **私聊**：直接和分身对话，CardKit 流式卡片实时渲染
-- **斜杠命令**：`/model`（切模型档案，会话原地重建保历史）/ `/new`（新会话）/ `/status` / `/restart`（官方重启）/ `/help`
+- **斜杠命令**：`/model`（切模型档案，会话原地重建保历史）/ `/new`（新会话）/ `/status` / `/restart`（官方重启）/ `/upgrade`（自升级）/ `/help`
 - **steer 插话**：生成过程中发消息 = 中途转向，注入当前流；收尾窗口残留自动补投，绝不静默丢弃
 - **文件 / 图片 / post 富文本**：全部接收——文件落 `work/uploads/`，富文本自动拍平为纯文本进对话
 - **会话续接**：DM 会话 ID 落盘（`dm/<open_id>.sid`），R2 重启后继续原会话
@@ -109,6 +109,26 @@ app_secret = ""
 停飞书通道、停 MCP 子进程），重启后自动恢复会话与未完成任务并回报。配置改动（模型等）随之生效。
 **不要**用 `kill` / `pkill` / `systemctl stop` 直接杀进程——权限门会拦（黄级 `host-restart` 规则），
 裸杀没有收尾与恢复，会失联。
+
+### 自升级（v0.19.0）
+
+多机部署不用逐台 SSH 重装。每日自动检查 GitHub latest release（`upgrade_check_enabled = true` 默认开）：
+
+- **A 档通知制（默认）**：发现新版 → 飞书通知全部 active DM「📦 发现新版本 vX（当前 Y）」，
+  回复 `/upgrade` 或让 agent 用 `upgrade` 工具完成升级
+- **B 档全自动**：`config.toml` 的 `[agent]` 段设 `auto_upgrade = true` → 发现新版自动
+  下载替换 + 重启生效（开始前与失败均有飞书通知）
+
+升级动作 = 下载对应平台 tar.gz（`r2-{os}-{arch}.tar.gz`）→ 解压 r2 二进制 →
+备份 `r2.old` → 临时文件 + rename 原子覆盖 → 复用 exec 重启通道生效（重启后自动恢复会话）。
+三入口：飞书 `/upgrade`、agent 的 `upgrade` 工具（**过权限门**——换代码 = 信任边界变化，
+恒黄级审批，规则名 `self-upgrade`）、每日定时检查。
+
+**手动回滚**（v1 不做自动回滚）：
+
+```bash
+cp r2.old r2 && systemctl restart r2   # 或用官方 /restart 通道
+```
 
 systemd 部署建议加 `Restart=always` 兜底（防崩溃场景；exec 自替换是主通道，不依赖它）：
 
@@ -187,6 +207,7 @@ cargo test --workspace        # core 213 + cli 32 等共 265 个测试
 | v0.10 | 飞书渠道（斜杠命令 / steer / 沙箱资源面板 / DM 跨重启续接） |
 | v0.11 | 三层记忆（MEMORY.md + history 工具）；文件/图片/post 接收；UTF-8 字节级修复 |
 | v0.12 | **macOS 原生支持**（沙箱平台分叉）+ GitHub Actions 四产物发版流水线 |
+| v0.19 | **自升级闭环**（检测新版 + 下载替换 + 自动重启生效；A 档通知制 / B 档全自动） |
 
 **路线**：Windows 适配（bash→PowerShell、信号模型）、vision 多模态档案、群聊打磨。
 
