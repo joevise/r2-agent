@@ -131,6 +131,15 @@ pub struct AgentConfig {
     /// 拦下问用户（无审批通道默认拒），红级直接拒。默认开（先紧后松）。
     #[serde(default = "default_approval_enabled")]
     pub approval_enabled: bool,
+    /// 后台任务聚合窗口（秒，v0.18.0）：同会话完成事件攒一条系统消息、一轮模型调用
+    #[serde(default = "default_watch_window_secs")]
+    pub watch_window_secs: u64,
+    /// 每会话每分钟唤醒上限（频率兜底；超过整组延 60s 再试）
+    #[serde(default = "default_watch_wake_max_per_min")]
+    pub watch_wake_max_per_min: u32,
+    /// spawn 工具 timeout_mins 缺省值（分钟；reg.timeout_mins=0 时 watcher 的兜底）
+    #[serde(default = "default_watch_timeout_mins")]
+    pub watch_timeout_mins: u64,
 }
 
 /// 上下文管理配置
@@ -278,12 +287,23 @@ fn default_env_clean() -> bool {
     // 默认开启：沙箱内进程不应看到宿主会话管理器句柄
     true
 }
-/// 默认 Extension 清单（全装 = v0.13 行为等价；v0.17.0 加 restart 官方重启通道）
+/// 默认 Extension 清单（全装 = v0.13 行为等价；v0.17.0 加 restart 官方重启通道；
+/// v0.18.0 加 watch 后台任务监控）
 pub fn default_extensions() -> Vec<String> {
-    ["evolution", "tasks", "summon", "mcp-admin", "restart"]
+    ["evolution", "tasks", "summon", "mcp-admin", "restart", "watch"]
         .iter()
         .map(|s| s.to_string())
         .collect()
+}
+fn default_watch_window_secs() -> u64 {
+    // 用户拍板：2 分钟聚合窗口
+    120
+}
+fn default_watch_wake_max_per_min() -> u32 {
+    2
+}
+fn default_watch_timeout_mins() -> u64 {
+    240
 }
 fn default_max_total_tokens() -> usize {
     // 0 = 自动：post_process / Agent 构造时按 models 注册表推导窗口预算
@@ -391,6 +411,9 @@ impl Default for AgentConfig {
             evolution_enabled: default_evolution_enabled(),
             extensions: default_extensions(),
             approval_enabled: default_approval_enabled(),
+            watch_window_secs: default_watch_window_secs(),
+            watch_wake_max_per_min: default_watch_wake_max_per_min(),
+            watch_timeout_mins: default_watch_timeout_mins(),
         }
     }
 }
@@ -841,7 +864,7 @@ bash_restrict_workdir = true
         assert_eq!(config.agent.extensions, default_extensions());
         assert_eq!(
             config.agent.extensions,
-            vec!["evolution", "tasks", "summon", "mcp-admin", "restart"]
+            vec!["evolution", "tasks", "summon", "mcp-admin", "restart", "watch"]
         );
         // 显式裁剪清单
         let toml_str = r#"

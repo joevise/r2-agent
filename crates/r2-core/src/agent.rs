@@ -296,6 +296,10 @@ pub struct Agent {
     /// 沙箱降级标记：container 档但 namespaces 不可用（构造时探一次）——
     /// 权限门据此把黄级升红级
     sandbox_degraded: bool,
+    /// 后台任务归属槽（v0.18.0 spawn/watch）：构造序 = 先建槽 → ExtCtx 带槽 →
+    /// build_tools（spawn 工具持克隆）→ 槽入本字段；壳层经 set_watch_notify
+    /// 写入 DM 归属，None = console（完成信号落盘但不主动唤醒）
+    watch_slot: crate::watch::WatchSlot,
 }
 
 impl Agent {
@@ -329,7 +333,7 @@ impl Agent {
 
     /// 组装工具注册表（v0.14.0）：核心 5 工具恒注册 + 按清单 resolve 的
     /// Extension 工具注入 + MCP 外部工具连接（push_tool 逻辑不动）
-    fn build_tools(config: &Config) -> ModelResult<ToolRegistry> {
+    fn build_tools(config: &Config, watch_slot: &crate::watch::WatchSlot) -> ModelResult<ToolRegistry> {
         let mut tools = ToolRegistry::new_core(
             &config.agent.work_dir,
             &config.sandbox,
@@ -341,6 +345,8 @@ impl Agent {
             work_dir: &config.agent.work_dir,
             session_dir: &config.session.dir,
             config_path: binding.as_deref(),
+            watch_slot: Some(watch_slot),
+            sandbox: Some(&config.sandbox),
         };
         for ext in crate::extensions::resolve_for(&config.agent) {
             tools.extend(ext.tools(&ext_ctx));
@@ -359,7 +365,8 @@ impl Agent {
         let max_tokens = config.agent.max_total_tokens;
         let (system_prompt, _sections) = build_system_prompt(&config);
         let context = ContextManager::new(&system_prompt, max_tokens, config.context.l1_threshold);
-        let tools = Self::build_tools(&config)?;
+        let watch_slot = crate::watch::new_watch_slot();
+        let tools = Self::build_tools(&config, &watch_slot)?;
         let session = Session::create(&crate::config::expand_tilde(&config.session.dir)).ok();
         // 会话 ID 透传给 provider（X-R2-Session 头）：排查假死可按会话聚合网关日志
         if let Some(s) = &session {
@@ -399,6 +406,7 @@ impl Agent {
             hooks,
             approvals,
             sandbox_degraded,
+            watch_slot,
         })
     }
 
@@ -424,7 +432,8 @@ impl Agent {
             max_tokens,
             config.context.l1_threshold,
         );
-        let tools = Self::build_tools(&config)?;
+        let watch_slot = crate::watch::new_watch_slot();
+        let tools = Self::build_tools(&config, &watch_slot)?;
         println!("已恢复会话 {session_id}（{count} 条历史消息）");
         #[cfg(feature = "l3-memory")]
         let (memory, embedding) = Self::init_memory(&config);
@@ -455,6 +464,7 @@ impl Agent {
             hooks,
             approvals,
             sandbox_degraded,
+            watch_slot,
         };
         // v0.12.6 持久化第一批 A：重启恢复时补写历史里缺结果的 tool_call
         // （崩溃时结果随进程蒸发，不补则下轮请求协议残废）。幂等。
@@ -489,7 +499,8 @@ impl Agent {
             max_tokens,
             config.context.l1_threshold,
         );
-        let tools = Self::build_tools(&config)?;
+        let watch_slot = crate::watch::new_watch_slot();
+        let tools = Self::build_tools(&config, &watch_slot)?;
         println!("已从会话 {parent_session_id} 分叉（继承 {count} 条消息，新会话 {new_id}）");
         #[cfg(feature = "l3-memory")]
         let (memory, embedding) = Self::init_memory(&config);
@@ -521,6 +532,7 @@ impl Agent {
             hooks,
             approvals,
             sandbox_degraded,
+            watch_slot,
         };
         // 分支可能复制了父会话的残缺尾部（有 tool_call 无 tool_result）——同 resume 补写
         let patched = agent.interrupt_pending_tools_on_restart();
@@ -531,6 +543,12 @@ impl Agent {
     }
 
     /// 注入事件广播通道（嵌入方使用；CLI 不调用，输出行为不变）
+    /// 写入后台任务归属（v0.18.0）：壳层在 DM 会话创建/重建后调用；
+    /// spawn 工具 execute 时读槽决定 reg 归属与回执文案
+    pub fn set_watch_notify(&self, n: crate::watch::WatchNotify) {
+        *self.watch_slot.lock().expect("watch 槽锁中毒") = Some(n);
+    }
+
     pub fn set_emitter(&mut self, emitter: tokio::sync::broadcast::Sender<AgentEvent>) {
         self.emitter = Some(emitter);
     }

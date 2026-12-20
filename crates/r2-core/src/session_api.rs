@@ -78,6 +78,12 @@ impl AgentSession {
         self.agent.sandbox_degraded()
     }
 
+    /// 写入后台任务归属（v0.18.0 spawn/watch）：DM 会话创建/重建后由壳层调用，
+    /// 转发给内部 Agent 的归属槽（spawn 工具 execute 时读）
+    pub fn set_watch_notify(&self, n: crate::watch::WatchNotify) {
+        self.agent.set_watch_notify(n);
+    }
+
     pub fn session_id(&self) -> Option<&str> {
         self.agent.session_id()
     }

@@ -514,8 +514,9 @@ impl Hook for ApprovalHook {
     }
 
     async fn on_tool_start(&self, call: &ToolCall, ctx: &HookCtx<'_>) -> Option<String> {
-        // MCP/文件工具不进门（MCP 是显式安装的受信工具；write/edit 本就锁 work_dir）
-        if call.name != "bash" {
+        // MCP/文件工具不进门（MCP 是显式安装的受信工具；write/edit 本就锁 work_dir）。
+        // v0.18.0：spawn 的 command 同样过门（黄级照样拦/走审批）
+        if !(call.name == "bash" || call.name == "spawn") {
             return None;
         }
         let args: serde_json::Value = serde_json::from_str(&call.arguments).ok()?;
@@ -957,6 +958,29 @@ mod tests {
         assert!(hook.on_tool_start(&bash_call_with("ls -la"), &ctx).await.is_none());
         let r = hook.on_tool_start(&bash_call_with("rm -rf /"), &ctx).await;
         assert!(r.unwrap().contains("已拒绝（高危操作）"));
+    }
+
+    #[tokio::test]
+    async fn test_hook_spawn_gated_like_bash() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hub = Arc::new(temp_hub(&tmp));
+        let hook = ApprovalHook::new(hub);
+        let mut provider = NullProvider;
+        let signals = crate::evolution::TurnSignals::default();
+        let ctx = hook_ctx(&mut provider, &signals, "s1");
+        let spawn_call = |cmd: &str| ToolCall {
+            id: "t".into(),
+            name: "spawn".into(),
+            arguments: serde_json::json!({"command": cmd, "description": "d"}).to_string(),
+        };
+        // 绿级放行
+        assert!(hook.on_tool_start(&spawn_call("sleep 5 && echo done"), &ctx).await.is_none());
+        // 红级直接拒
+        let r = hook.on_tool_start(&spawn_call("rm -rf /"), &ctx).await;
+        assert!(r.unwrap().contains("已拒绝（高危操作）"));
+        // 黄级无审批通道默认拒
+        let r = hook.on_tool_start(&spawn_call("sudo apt install vim"), &ctx).await;
+        assert!(r.expect("spawn 黄级应拦截").contains("无审批通道"));
     }
 
     #[tokio::test]

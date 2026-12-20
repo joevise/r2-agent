@@ -8,6 +8,7 @@ mod history;
 pub(crate) mod mcp_admin;
 mod read;
 pub(crate) mod restart;
+pub(crate) mod spawn;
 pub(crate) mod summon;
 pub(crate) mod task_tool;
 mod write;
@@ -196,6 +197,8 @@ mod tests {
             work_dir: dir.to_str().unwrap(),
             session_dir: "/tmp/r2-test-sessions",
             config_path: None,
+            watch_slot: None,
+            sandbox: None,
         };
         for ext in crate::extensions::resolve(&crate::config::default_extensions()) {
             reg.extend(ext.tools(&ctx));
@@ -248,8 +251,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let reg = make_registry(tmp.path());
         let schemas = reg.schemas();
-        // 默认清单下 9 个（核心 5 + tasks/summon/mcp-admin/restart 各 1）
-        assert_eq!(schemas.len(), 9);
+        // 默认清单下 10 个（核心 5 + tasks/summon/mcp-admin/restart/watch 各 1）
+        assert_eq!(schemas.len(), 10);
         let names: Vec<&str> = schemas.iter().map(|s| s.name.as_str()).collect();
         assert!(names.contains(&"read"));
         assert!(names.contains(&"write"));
@@ -260,6 +263,7 @@ mod tests {
         assert!(names.contains(&"bash"));
         assert!(names.contains(&"mcp"));
         assert!(names.contains(&"summon"));
+        assert!(names.contains(&"spawn"));
         for s in &schemas {
             assert!(s.parameters["type"] == "object");
         }

@@ -20,6 +20,7 @@ use r2_core::config::{self, Config};
 use r2_core::groups::{self, GroupEvent};
 use r2_core::session::{self, Session, SessionSummary};
 use r2_core::tools::ToolRegistry;
+use r2_core::watch::{self, WatchEvent, WatchEventKind};
 use r2_core::{rpc, AgentEvent, AgentSession};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
@@ -394,6 +395,8 @@ fn build_tool_list(config: &Config) -> Vec<Value> {
         work_dir: &work_dir,
         session_dir: &config.session.dir,
         config_path: binding.as_deref(),
+        watch_slot: None,
+        sandbox: Some(&config.sandbox),
     };
     for ext in r2_core::extensions::resolve_for(&config.agent) {
         registry.extend(ext.tools(&ext_ctx));
@@ -2149,6 +2152,10 @@ async fn dm_slash_command(
             let cfg = dm_config(state, agent);
             match AgentSession::new(cfg) {
                 Ok(s) => {
+                    s.set_watch_notify(watch::WatchNotify {
+                        agent: agent.to_string(),
+                        open_id: open_id.to_string(),
+                    });
                     let sid = s.session_id().map(|x| x[..8.min(x.len())].to_string()).unwrap_or_default();
                     let steer = s.steer_handle();
                     let activity = s.activity_handle();
@@ -2217,6 +2224,10 @@ async fn dm_slash_command(
             };
             match rebuilt {
                 Ok(s) => {
+                    s.set_watch_notify(watch::WatchNotify {
+                        agent: agent.to_string(),
+                        open_id: open_id.to_string(),
+                    });
                     let steer = s.steer_handle();
                     let activity = s.activity_handle();
                     let hub = s.approvals();
@@ -2635,6 +2646,11 @@ async fn get_dm_session(
         None => AgentSession::new(dm_config(state, agent)),
     };
     let session = session.map_err(|e| format!("（创建会话失败：{e}）"))?;
+    // v0.18.0：spawn 工具归属槽——本 DM 会话派的后台任务完成时唤醒这里
+    session.set_watch_notify(watch::WatchNotify {
+        agent: agent.to_string(),
+        open_id: open_id.to_string(),
+    });
     if let Some(sid) = session.session_id() {
         write_dm_sid(agent, open_id, sid);
     }
@@ -2743,8 +2759,10 @@ async fn handle_dm(
         }
     }
     // v0.15.0：用户真实消息进线 = 用户在场接手，清启动续跑 marker（计数归零）；
-    // 内部续跑合成消息（空 message_id + DM_RESUME_MSG）不清，保崩溃循环计数
-    if !(dm.message_id.is_empty() && dm.text == DM_RESUME_MSG) {
+    // 内部合成消息（空 message_id 的续跑/后台任务唤醒通知）不清，保崩溃循环计数
+    if !(dm.message_id.is_empty()
+        && (dm.text == DM_RESUME_MSG || dm.text.starts_with("[系统通知]")))
+    {
         clear_dm_resume_marker(&agent, &dm.open_id);
     }
     // c. 会话获取：每 (agent, open_id) 一个持久 AgentSession
@@ -4157,6 +4175,210 @@ fn spawn_scheduler(state: Arc<WebState>) {
     });
 }
 
+// ---------- v0.18.0 后台任务 watcher（spawn/watch 体系：完成自动唤醒会话） ----------
+
+/// 扫描事件的标记动作：Done/Orphan 唤醒前置 consumed；Timeout 进组前落 reminded
+/// （防窗口期内每 10s 重复进组）
+#[derive(Debug)]
+enum WatchMark {
+    ConsumedOnWake,
+    RemindedNow,
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// 扫描 watch_dir（watcher 只读 + 写标记文件；纯机械判定，验收由被唤醒的 agent 做）：
+/// 未 consumed 的任务目录 → done 完成事件 / 孤儿事件 / 超时提醒事件
+fn watch_scan(now: u64, cfg_timeout_mins: u64) -> Vec<(WatchEvent, WatchMark)> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(watch::watch_dir()) else {
+        return out;
+    };
+    for e in entries.flatten() {
+        let td = e.path();
+        if !td.is_dir() || td.join("consumed").exists() {
+            continue;
+        }
+        let Some(reg) = watch::load_reg(&td) else {
+            continue;
+        };
+        // done 内容 = 退出码数字；解析失败（半截写入窗口）本轮跳过，下轮再判
+        let done_exit = match std::fs::read_to_string(td.join("done")) {
+            Ok(s) => match s.trim().parse::<i32>() {
+                Ok(c) => Some(c),
+                Err(_) => continue,
+            },
+            Err(_) => None,
+        };
+        let mut reg = reg;
+        if reg.timeout_mins == 0 {
+            reg.timeout_mins = cfg_timeout_mins; // config 兜底（spawn 工具恒写 >0）
+        }
+        let reminded = td.join("reminded").exists();
+        let alive = watch::process_alive(reg.pid);
+        let Some(kind) = watch::classify(&reg, done_exit, reminded, alive, now) else {
+            continue;
+        };
+        let mark = match kind {
+            WatchEventKind::Timeout => WatchMark::RemindedNow,
+            _ => WatchMark::ConsumedOnWake,
+        };
+        out.push((
+            WatchEvent {
+                task_id: reg.task_id,
+                description: reg.description,
+                agent: reg.agent,
+                open_id: reg.open_id,
+                kind,
+                duration_secs: now.saturating_sub(reg.spawned_at),
+                log_path: td.join("task.log").display().to_string(),
+            },
+            mark,
+        ));
+    }
+    out
+}
+
+/// 唤醒一组事件：DM 归属走 handle_dm 完整管线（dm_resume_fut 同款合成 FeishuDm）；
+/// console 归属（open_id 空）不唤醒——WS notice + eprintln
+async fn watch_wake_group(state: &Arc<WebState>, events: &[WatchEvent]) {
+    let msg = watch::wake_message(events);
+    let (agent, open_id) = (&events[0].agent, &events[0].open_id);
+    if open_id.is_empty() {
+        let names: Vec<String> = events
+            .iter()
+            .map(|e| format!("{}「{}」", e.task_id, e.description))
+            .collect();
+        let _ = state.event_tx.send(json!({
+            "t": "notice",
+            "text": format!("后台任务{}完成（详见 ~/.r2/watch）", names.join("、")),
+        }));
+        eprintln!("[watch] {msg}");
+        return;
+    }
+    let client = state
+        .channels
+        .lock()
+        .expect("通道锁中毒")
+        .get(agent)
+        .map(|rt| rt.client.clone());
+    let cf = agents::list_profiles()
+        .into_iter()
+        .find(|p| &p.name == agent)
+        .map(|p| p.channel_feishu);
+    match (client, cf) {
+        (Some(client), Some(cf)) => {
+            handle_dm(
+                state.clone(),
+                agent.clone(),
+                cf,
+                client,
+                FeishuDm {
+                    open_id: open_id.clone(),
+                    message_id: String::new(), // 内部消息：无真实 message_id
+                    text: msg,
+                    msg_type: "text".into(),
+                    resource_key: String::new(),
+                    file_name: String::new(),
+                },
+            )
+            .await;
+        }
+        _ => {
+            // 通道不在线：事件已 consumed，降级 WS + 日志（agent 上线后可凭日志验收）
+            let _ = state.event_tx.send(json!({
+                "t": "notice",
+                "text": format!("后台任务完成但飞书通道「{agent}」不在线（详见 ~/.r2/watch）"),
+            }));
+            eprintln!("[watch] 通道不在线，唤醒降级（{agent}/{open_id}）：{msg}");
+        }
+    }
+}
+
+/// watcher 启动时清理 >48h 的 consumed 任务目录（任务目录平时保留——agent 要读 log 验收）
+fn watch_cleanup_consumed() {
+    let cutoff = now_secs().saturating_sub(48 * 3600);
+    let Ok(entries) = std::fs::read_dir(watch::watch_dir()) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let td = e.path();
+        let Ok(meta) = std::fs::metadata(td.join("consumed")) else {
+            continue;
+        };
+        let stale = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() < cutoff)
+            .unwrap_or(false);
+        if stale {
+            let _ = std::fs::remove_dir_all(&td);
+        }
+    }
+}
+
+/// 常驻 watcher（同 scheduler 模式）：每 10s 扫完成信号 → 聚合窗口（B 档
+/// 120s + 失败插队 + 频率兜底 ≤2 次/分）→ 唤醒原会话。重启恢复：pending
+/// 窗口丢失没关系——done 未 consumed 的目录重新扫出即重新进窗口
+fn spawn_watcher(state: Arc<WebState>) {
+    tokio::spawn(async move {
+        watch_cleanup_consumed();
+        let mut agg = watch::WatchAggregator::new();
+        loop {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            let (window_secs, wake_max, cfg_timeout) = {
+                let cfg = state.config.lock().expect("config 锁中毒");
+                (
+                    cfg.agent.watch_window_secs,
+                    cfg.agent.watch_wake_max_per_min,
+                    cfg.agent.watch_timeout_mins,
+                )
+            };
+            let now = now_secs();
+            for (ev, mark) in watch_scan(now, cfg_timeout) {
+                if agg.has_task(&ev.task_id) {
+                    continue; // 窗口期内重复扫出，去重
+                }
+                if matches!(mark, WatchMark::RemindedNow) {
+                    let _ = std::fs::write(
+                        watch::watch_dir().join(&ev.task_id).join("reminded"),
+                        b"",
+                    );
+                }
+                agg.add(ev, now, window_secs);
+            }
+            for key in agg.due(now) {
+                // 频率兜底：近 60s 唤醒超限 → 整组延 60s 再试（事件保留）
+                if !agg.wake_allowed(&key, now, wake_max) {
+                    agg.postpone(&key, now, 60);
+                    continue;
+                }
+                let events = agg.take(&key, now);
+                if events.is_empty() {
+                    continue;
+                }
+                // 唤醒前置 .consumed（防 watcher 重启重复唤醒）；Timeout 提醒不消费
+                // （任务还在跑，done 事件后续仍要报）
+                for ev in &events {
+                    if !matches!(ev.kind, WatchEventKind::Timeout) {
+                        let _ = std::fs::write(
+                            watch::watch_dir().join(&ev.task_id).join("consumed"),
+                            b"",
+                        );
+                    }
+                }
+                watch_wake_group(&state, &events).await;
+            }
+        }
+    });
+}
+
 /// web 进程日志落盘（INCIDENT-20261007-ODIN P1-5）：stdout/stderr 重定向到
 /// ~/.r2/logs/web.log（append，超 5MB 轮转成 web.log.1，只留一代）。
 /// 失败（如权限）降级：保持现状并 eprintln 提示，不阻塞启动。
@@ -4460,6 +4682,8 @@ pub async fn run(config: Config, port: u16, host: String) -> Result<(), Box<dyn 
     spawn_scheduler(state.clone());
     // v0.17.0：host 重启信号泵（restart 工具 → 统一调度）
     spawn_restart_signal_pump(&state);
+    // v0.18.0：后台任务 watcher（spawn/watch 体系：完成信号 → 唤醒原会话）
+    spawn_watcher(state.clone());
     // v0.17.0：重启 marker 恢复（Feishu 回报等通道首次 Connected；Console/Silent 直接删）
     restore_restart_ctx(&state);
     let state_channels = state.clone();
@@ -4762,6 +4986,111 @@ mod tests {
         assert!(s.contains("队列中还有 1 条"), "{s}");
         let s2 = busy_status_text(None, 3);
         assert!(s2.contains("思考/处理中"), "{s2}");
+    }
+
+    // ── v0.18.0 watcher 扫描 ──
+
+    /// 在临时 HOME 下落一个任务目录（reg + 可选 done/consumed/reminded）
+    fn plant_watch_task(
+        tmp: &tempfile::TempDir,
+        task_id: &str,
+        spawned_at: u64,
+        pid: u32,
+        timeout_mins: u64,
+        done: Option<&str>,
+        consumed: bool,
+        reminded: bool,
+    ) {
+        let td = tmp.path().join(".r2/watch").join(task_id);
+        std::fs::create_dir_all(&td).unwrap();
+        let reg = watch::WatchReg {
+            task_id: task_id.to_string(),
+            description: format!("任务{task_id}"),
+            command: "echo x".to_string(),
+            agent: "main".to_string(),
+            open_id: "ou_t".to_string(),
+            session_id: String::new(),
+            spawned_at,
+            pid,
+            timeout_mins,
+        };
+        watch::save_reg(&td, &reg).unwrap();
+        if let Some(c) = done {
+            std::fs::write(td.join("done"), c).unwrap();
+        }
+        if consumed {
+            std::fs::write(td.join("consumed"), b"").unwrap();
+        }
+        if reminded {
+            std::fs::write(td.join("reminded"), b"").unwrap();
+        }
+    }
+
+    #[test]
+    fn test_watch_scan_done_and_consumed_skip() {
+        let _g = HOME_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        let old_home = std::env::var("HOME").ok();
+        std::env::set_var("HOME", tmp.path());
+        let now = now_secs();
+        plant_watch_task(&tmp, "w_a", now - 100, 0, 240, Some("0"), false, false);
+        plant_watch_task(&tmp, "w_b", now - 100, 0, 240, Some("1"), false, false);
+        plant_watch_task(&tmp, "w_c", now - 100, 0, 240, Some("0"), true, false);
+        let got = watch_scan(now, 240);
+        std::env::set_var("HOME", old_home.unwrap_or_default());
+        assert_eq!(got.len(), 2, "consumed 目录应跳过：{got:?}");
+        let a = got.iter().find(|(e, _)| e.task_id == "w_a").unwrap();
+        assert_eq!(a.0.kind, WatchEventKind::Done(0));
+        assert!(matches!(a.1, WatchMark::ConsumedOnWake));
+        assert!(a.0.log_path.ends_with("w_a/task.log"));
+        let b = got.iter().find(|(e, _)| e.task_id == "w_b").unwrap();
+        assert_eq!(b.0.kind, WatchEventKind::Done(1));
+        assert!(b.0.kind.is_failure());
+    }
+
+    #[test]
+    fn test_watch_scan_orphan_and_timeout() {
+        let _g = HOME_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        let old_home = std::env::var("HOME").ok();
+        std::env::set_var("HOME", tmp.path());
+        let now = now_secs();
+        // 孤儿：真起一个短命进程拿 pid（死后 process_alive=false）
+        let mut child = std::process::Command::new("sleep").arg("0.05").spawn().unwrap();
+        let dead_pid = child.id();
+        child.wait().unwrap();
+        plant_watch_task(&tmp, "w_orph", now - 3600, dead_pid, 240, None, false, false);
+        // 超时提醒：自己 pid（必活）+ 超时阈值已到
+        plant_watch_task(&tmp, "w_slow", now - 3600, std::process::id(), 1, None, false, false);
+        // 已提醒过：不再报
+        plant_watch_task(&tmp, "w_slow2", now - 3600, std::process::id(), 1, None, false, true);
+        // 运行中未超时：不报
+        plant_watch_task(&tmp, "w_run", now - 10, std::process::id(), 240, None, false, false);
+        let got = watch_scan(now, 240);
+        std::env::set_var("HOME", old_home.unwrap_or_default());
+        assert_eq!(got.len(), 2, "{got:?}");
+        let o = got.iter().find(|(e, _)| e.task_id == "w_orph").unwrap();
+        assert_eq!(o.0.kind, WatchEventKind::Orphan);
+        assert!(matches!(o.1, WatchMark::ConsumedOnWake));
+        let t = got.iter().find(|(e, _)| e.task_id == "w_slow").unwrap();
+        assert_eq!(t.0.kind, WatchEventKind::Timeout);
+        assert!(matches!(t.1, WatchMark::RemindedNow));
+        assert!(!t.0.kind.is_failure());
+    }
+
+    #[test]
+    fn test_watch_scan_uses_config_timeout_when_reg_zero() {
+        let _g = HOME_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        let old_home = std::env::var("HOME").ok();
+        std::env::set_var("HOME", tmp.path());
+        let now = now_secs();
+        // reg.timeout_mins=0 → config 兜底（120 分钟）：运行 100 分钟未超时
+        plant_watch_task(&tmp, "w_z", now - 6000, std::process::id(), 0, None, false, false);
+        assert!(watch_scan(now, 120).is_empty());
+        // config 兜底 90 分钟：超时
+        assert_eq!(watch_scan(now, 90).len(), 1);
+        std::env::set_var("HOME", old_home.unwrap_or_default());
     }
 
     #[test]

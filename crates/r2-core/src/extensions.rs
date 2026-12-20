@@ -12,6 +12,10 @@ pub struct ExtCtx<'a> {
     pub session_dir: &'a str,
     /// MCP 配置写回路径（mcp_admin 需要）
     pub config_path: Option<&'a str>,
+    /// 后台任务归属槽（watch extension 的 spawn 工具用；测试/web 工具清单传 None）
+    pub watch_slot: Option<&'a crate::watch::WatchSlot>,
+    /// 沙箱配置（spawn 工具复用 bash 同款沙箱构造；None 时用默认配置）
+    pub sandbox: Option<&'a crate::config::SandboxConfig>,
 }
 
 /// Extension：命名单元 = 工具 + prompt 段 + hooks（三者皆可空）
@@ -42,6 +46,7 @@ pub fn builtin() -> Vec<Arc<dyn Extension>> {
         Arc::new(SummonExtension),
         Arc::new(McpAdminExtension),
         Arc::new(RestartExtension),
+        Arc::new(WatchExtension),
     ]
 }
 
@@ -176,6 +181,33 @@ impl Extension for RestartExtension {
     }
 }
 
+/// watch：后台任务监控（v0.18.0）——spawn 工具（完成信号 + 归属槽登记，
+/// 常驻 watcher 扫信号唤醒原会话）
+struct WatchExtension;
+
+impl Extension for WatchExtension {
+    fn name(&self) -> &str {
+        "watch"
+    }
+    fn title(&self) -> &str {
+        ""
+    }
+    fn description(&self) -> &str {
+        "后台长任务监控（spawn 工具 + 完成自动唤醒汇报）"
+    }
+    fn tools(&self, ctx: &ExtCtx) -> Vec<Box<dyn Tool>> {
+        let cfg = ctx.sandbox.cloned().unwrap_or_default();
+        match crate::tools::spawn::SpawnTool::new(ctx.work_dir, &cfg, ctx.watch_slot.cloned())
+        {
+            Ok(t) => vec![Box::new(t)],
+            Err(e) => {
+                eprintln!("[extensions] spawn 工具构造失败（{e}），watch extension 降级为空");
+                vec![]
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -185,13 +217,18 @@ mod tests {
             work_dir: "/tmp/r2-ext-test",
             session_dir: "/tmp/r2-ext-test-sessions",
             config_path: Some("/tmp/r2-ext-test/config.toml"),
+            watch_slot: None,
+            sandbox: None,
         }
     }
 
     #[test]
     fn test_builtin_registry_names() {
         let names: Vec<String> = builtin().iter().map(|e| e.name().to_string()).collect();
-        assert_eq!(names, vec!["evolution", "tasks", "summon", "mcp-admin", "restart"]);
+        assert_eq!(
+            names,
+            vec!["evolution", "tasks", "summon", "mcp-admin", "restart", "watch"]
+        );
         for e in builtin() {
             assert!(!e.description().is_empty(), "{} 缺 description", e.name());
         }
@@ -220,12 +257,12 @@ mod tests {
     #[test]
     fn test_resolve_for_evolution_enabled_filter() {
         let mut agent = crate::config::AgentConfig::default();
-        // 默认全开：5 个全在
-        assert_eq!(resolve_for(&agent).len(), 5);
+        // 默认全开：6 个全在
+        assert_eq!(resolve_for(&agent).len(), 6);
         // v0.13 兼容开关：false 时过滤 evolution（即便清单里有）
         agent.evolution_enabled = false;
         let out = resolve_for(&agent);
-        assert_eq!(out.len(), 4);
+        assert_eq!(out.len(), 5);
         assert!(!out.iter().any(|e| e.name() == "evolution"));
     }
 
@@ -256,17 +293,18 @@ mod tests {
         assert_eq!(tool_name(&by_name("summon")), "summon");
         assert_eq!(tool_name(&by_name("mcp-admin")), "mcp");
         assert_eq!(tool_name(&by_name("restart")), "restart");
+        assert_eq!(tool_name(&by_name("watch")), "spawn");
     }
 
     #[test]
     fn test_default_extensions_resolve_full_set() {
-        // 默认清单 = 全装（v0.13 行为等价 + v0.17.0 restart）：5 extension、4 个工具、1 hook
+        // 默认清单 = 全装（v0.13 行为等价 + restart + watch）：6 extension、5 个工具、1 hook
         let out = resolve(&crate::config::default_extensions());
-        assert_eq!(out.len(), 5);
+        assert_eq!(out.len(), 6);
         let c = ctx();
         let n_tools: usize = out.iter().map(|e| e.tools(&c).len()).sum();
         let n_hooks: usize = out.iter().map(|e| e.hooks().len()).sum();
-        assert_eq!(n_tools, 4);
+        assert_eq!(n_tools, 5);
         assert_eq!(n_hooks, 1);
     }
 }
